@@ -186,9 +186,10 @@ export function leadingZeroBits(buf) {
   return n;
 }
 
-export async function solvePow({ c, s, bits }, onProgress) {
+export async function solvePow({ c, s, bits }, onProgress, { signal } = {}) {
   const BATCH = 256;
   for (let base = 0; ; base += BATCH) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     const hashes = await Promise.all(Array.from({ length: BATCH }, (_, i) => sha256(te.encode(`${c}.${base + i}`))));
     for (let i = 0; i < BATCH; i++) {
       if (leadingZeroBits(hashes[i]) >= bits) return { c, s, n: String(base + i) };

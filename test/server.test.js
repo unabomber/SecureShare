@@ -1,5 +1,8 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { loadConfig } from '../server/config.js';
 import { createApp } from '../server/app.js';
 import { createPow } from '../server/pow.js';
@@ -217,4 +220,122 @@ test('limiter unit: refills over time', () => {
   t += 1000;
   assert.equal(l.take('a'), true);
   assert.equal(l.take('a'), false);
+});
+
+test('limiter unit: evicts LRU instead of failing open when saturated', () => {
+  const l = createLimiter({ capacity: 1, perSec: 0, max: 2, now: () => 0 });
+  assert.equal(l.take('a'), true);
+  assert.equal(l.take('b'), true);
+  // Touch 'a' so 'b' becomes LRU (still exhausted).
+  assert.equal(l.take('a'), false);
+  // Inserting 'c' evicts 'b' (LRU), keeping 'a' rate-limited and tracking 'c'.
+  assert.equal(l.take('c'), true);
+  assert.equal(l.take('c'), false);
+  assert.equal(l.take('a'), false);
+});
+
+test('pow unit: evicts oldest used challenge instead of failing closed at maxUsed', () => {
+  const p = createPow({ bits: 0, ttlSec: 60, maxUsed: 2, now: () => 1_000_000 });
+  const c1 = p.issue('create');
+  const c2 = p.issue('create');
+  const c3 = p.issue('create');
+  assert.equal(p.verify('create', { c: c1.c, s: c1.s, n: '0' }), true);
+  assert.equal(p.verify('create', { c: c2.c, s: c2.s, n: '0' }), true);
+  // c3 must still succeed even though maxUsed (2) was reached.
+  assert.equal(p.verify('create', { c: c3.c, s: c3.s, n: '0' }), true);
+  // c2 is still in the cache and cannot be replayed.
+  assert.equal(p.verify('create', { c: c2.c, s: c2.s, n: '0' }), false);
+});
+
+test('rate limiting uses rightmost non-empty client-ip header entry', async () => {
+  const lim = createApp({
+    ...cfg,
+    dbPath: ':memory:',
+    clientIpHeader: 'x-forwarded-for',
+    limits: { ...cfg.limits, general: { capacity: 1, perSec: 0 } },
+  });
+  await new Promise((r) => lim.server.listen(0, '127.0.0.1', r));
+  const b = `http://127.0.0.1:${lim.server.address().port}`;
+  const hit = (xff) => fetch(`${b}/api/config`, { headers: { 'x-forwarded-for': xff } }).then((r) => r.status);
+  assert.equal(await hit('9.9.9.9, 1.1.1.1'), 200);
+  // Spoofing a different leftmost IP must not bypass the limit for 1.1.1.1.
+  assert.equal(await hit('8.8.8.8, 1.1.1.1'), 429);
+  await lim.close();
+});
+
+test('capacity cap ignores expired drops before periodic sweep', async () => {
+  let t = 1_000_000_000;
+  const small = createApp({ ...cfg, dbPath: ':memory:', maxDrops: 1 }, { now: () => t });
+  await new Promise((r) => small.server.listen(0, '127.0.0.1', r));
+  const b = `http://127.0.0.1:${small.server.address().port}`;
+  const mk = async () => {
+    const ch = await (await fetch(`${b}/api/pow?purpose=create`)).json();
+    const keys = await generateDropKeys();
+    return fetch(`${b}/api/drops`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tokenHash: keys.tokenHash, ttl: 3600, pow: await solvePow(ch) }),
+    });
+  };
+  assert.equal((await mk()).status, 201);
+  assert.equal((await mk()).status, 503);
+  t += 3601_000;
+  assert.equal((await mk()).status, 201);
+  await small.close();
+});
+
+test('fetching secret bounds remaining lifetime to 300s', async () => {
+  let t = 1_000_000_000;
+  const clock = createApp({ ...cfg, dbPath: ':memory:' }, { now: () => t });
+  await new Promise((r) => clock.server.listen(0, '127.0.0.1', r));
+  const b = `http://127.0.0.1:${clock.server.address().port}`;
+  const keys = await generateDropKeys();
+  const ch1 = await (await fetch(`${b}/api/pow?purpose=create`)).json();
+  const { id } = await (await fetch(`${b}/api/drops`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ tokenHash: keys.tokenHash, ttl: 3600, pow: await solvePow(ch1) }),
+  })).json();
+  const ch2 = await (await fetch(`${b}/api/pow?purpose=submit`)).json();
+  const blob = await encryptTo(keys.publicRaw, te.encode('hello'), id);
+  assert.equal((await fetch(`${b}/api/drops/${id}/secret`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ciphertext: b64u.enc(blob), pow: await solvePow(ch2) }),
+  })).status, 204);
+
+  assert.equal((await fetch(`${b}/api/drops/${id}/secret`, { headers: bearer(keys.readToken) })).status, 200);
+  t += 301_000;
+  assert.equal((await fetch(`${b}/api/drops/${id}/secret`, { headers: bearer(keys.readToken) })).status, 404);
+  await clock.close();
+});
+
+test('deleting a drop checkpoints and truncates the SQLite WAL immediately', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sealdrop-wal-'));
+  const dbPath = join(dir, 'sealdrop.db');
+  const fileApp = createApp({ ...cfg, dbPath });
+  await new Promise((r) => fileApp.server.listen(0, '127.0.0.1', r));
+  const b = `http://127.0.0.1:${fileApp.server.address().port}`;
+  try {
+    const keys = await generateDropKeys();
+    const ch1 = await (await fetch(`${b}/api/pow?purpose=create`)).json();
+    const { id } = await (await fetch(`${b}/api/drops`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tokenHash: keys.tokenHash, ttl: 3600, pow: await solvePow(ch1) }),
+    })).json();
+    const ch2 = await (await fetch(`${b}/api/pow?purpose=submit`)).json();
+    const blob = await encryptTo(keys.publicRaw, te.encode('secret-in-wal'), id);
+    await fetch(`${b}/api/drops/${id}/secret`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ciphertext: b64u.enc(blob), pow: await solvePow(ch2) }),
+    });
+    assert.ok(statSync(`${dbPath}-wal`).size > 0);
+    assert.equal((await fetch(`${b}/api/drops/${id}`, { method: 'DELETE', headers: bearer(keys.readToken) })).status, 204);
+    assert.equal(statSync(`${dbPath}-wal`).size, 0);
+  } finally {
+    await fileApp.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -47,10 +47,10 @@ async function api(path, { method = 'GET', body, token } = {}) {
   return data;
 }
 
-async function proofOfWork(purpose, setStatus) {
+async function proofOfWork(purpose, setStatus, signal) {
   setStatus('Running anti-abuse check…');
   const ch = await api(`/api/pow?purpose=${purpose}`);
-  return solvePow(ch, (n) => setStatus(`Running anti-abuse check… (${n.toLocaleString()} attempts)`));
+  return solvePow(ch, (n) => setStatus(`Running anti-abuse check… (${n.toLocaleString()} attempts)`), { signal });
 }
 
 async function copy(text, btn) {
@@ -93,8 +93,11 @@ async function home() {
         if (pass.value !== pass2.value) return err.replaceChildren(note('The passphrases do not match.', 'err'));
         submit.disabled = true;
         try {
-          await createDrop({ ttl: Number(ttl.value), passphrase: pass.value, usePasskey: !!pk?.checked }, (s) => (status.textContent = s));
+          await createDrop({ ttl: Number(ttl.value), passphrase: pass.value, usePasskey: !!pk?.checked, signal: routeAbort?.signal }, (s) => (status.textContent = s));
+          pass.value = '';
+          pass2.value = '';
         } catch (ex) {
+          if (ex.name === 'AbortError') return;
           err.replaceChildren(note(errText(ex), 'err'));
           status.textContent = '';
           submit.disabled = false;
@@ -129,8 +132,8 @@ async function home() {
   );
 }
 
-async function createDrop({ ttl, passphrase, usePasskey }, setStatus) {
-  const solved = await proofOfWork('create', setStatus);
+async function createDrop({ ttl, passphrase, usePasskey, signal }, setStatus) {
+  const solved = await proofOfWork('create', setStatus, signal);
   setStatus('Generating keys…');
   const keys = await generateDropKeys();
   const res = await api('/api/drops', { method: 'POST', body: { tokenHash: keys.tokenHash, ttl, pow: solved } });
@@ -161,10 +164,19 @@ async function showCreated(res, publicRaw, file, passkeyMsg) {
   const sendLink = `${location.origin}/d/${res.id}#${b64u.enc(publicRaw)}`;
   const readLink = `${location.origin}/r/${res.id}`;
   const fp = await fingerprint(publicRaw);
-  const url = URL.createObjectURL(new Blob([JSON.stringify(file)], { type: 'application/json' }));
-  const download = h('a', { href: url, download: `sealdrop-${res.id.slice(0, 6)}.recovery.json`, hidden: true });
-  document.body.append(download); // must be attached for Firefox to honour click()
-  const dlBtn = h('button', { type: 'button', onclick: () => download.click() }, 'Download recovery file');
+  const payload = JSON.stringify(file);
+  const filename = `sealdrop-${res.id.slice(0, 6)}.recovery.json`;
+  const downloadFile = () => {
+    const url = URL.createObjectURL(new Blob([payload], { type: 'application/json' }));
+    const a = h('a', { href: url, download: filename, hidden: true });
+    document.body.append(a); // must be attached for Firefox to honour click()
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      a.remove();
+    }, 10_000);
+  };
+  const dlBtn = h('button', { type: 'button', onclick: downloadFile }, 'Download recovery file');
 
   render(
     h('h1', {}, 'Your drop is ready'),
@@ -195,7 +207,7 @@ async function showCreated(res, publicRaw, file, passkeyMsg) {
       h('div', { class: 'row' }, h('a', { href: `/r/${res.id}`, 'data-link': true }, 'Open the receive page')),
     ),
   );
-  setTimeout(() => download.click(), 300);
+  downloadFile();
 }
 
 function gone(title = 'This link is invalid or has expired') {
@@ -240,7 +252,7 @@ async function send(id) {
         if (bytes.length > cfg.maxSecretBytes) return err.replaceChildren(note(`Too long: the limit is ${cfg.maxSecretBytes} bytes.`, 'err'));
         btn.disabled = true;
         try {
-          const solved = await proofOfWork('submit', (s) => (status.textContent = s));
+          const solved = await proofOfWork('submit', (s) => (status.textContent = s), routeAbort?.signal);
           status.textContent = 'Encrypting…';
           const blob = await encryptTo(pub, bytes, id);
           await api(`/api/drops/${id}/secret`, { method: 'POST', body: { ciphertext: b64u.enc(blob), pow: solved } });
@@ -249,6 +261,7 @@ async function send(id) {
             h('div', { class: 'card' }, h('h2', {}, 'Delivered'), note('Your secret was encrypted in this browser and sent. Only the recipient can open it, once.', 'ok'), h('p', { class: 'small' }, 'You can close this tab. Let the recipient know it is ready.')),
           );
         } catch (ex) {
+          if (ex.name === 'AbortError') return;
           err.replaceChildren(note(ex.code === 'already_filled' ? ERRORS.already_filled : ex.code ? errText(ex) : `Could not send: ${ex.message}`, 'err'));
           status.textContent = '';
           btn.disabled = false;
@@ -372,14 +385,18 @@ async function receive(id) {
 }
 
 function showSecret(text, burned) {
-  const box = h('div', { class: 'secret hidden', id: 'secret-box', 'aria-live': 'polite' });
-  box.textContent = text;
+  let secret = text;
+  let shown = false;
+  const box = h('div', { class: 'secret hidden', id: 'secret-box', 'aria-live': 'polite' }, '••••••••••••••••');
   const reveal = h('button', { type: 'button', onclick: () => {
-    box.classList.toggle('hidden');
-    reveal.textContent = box.classList.contains('hidden') ? 'Reveal' : 'Hide';
+    shown = !shown;
+    box.classList.toggle('hidden', !shown);
+    box.textContent = shown ? secret : '••••••••••••••••';
+    reveal.textContent = shown ? 'Hide' : 'Reveal';
   } }, 'Reveal');
-  const copyBtn = h('button', { type: 'button', class: 'ghost', onclick: () => copy(box.textContent, copyBtn) }, 'Copy');
+  const copyBtn = h('button', { type: 'button', class: 'ghost', onclick: () => copy(secret, copyBtn) }, 'Copy');
   const clear = h('button', { type: 'button', class: 'ghost', onclick: () => {
+    secret = '';
     box.textContent = '';
     render(h('div', { class: 'card' }, h('h2', {}, 'Cleared'), h('p', {}, 'The secret has been removed from this page.')));
   } }, 'Clear from screen');
@@ -426,10 +443,15 @@ function about() {
 }
 
 // ---- router --------------------------------------------------------------------------------
+let routeAbort = null;
 function route() {
+  routeAbort?.abort();
+  routeAbort = new AbortController();
   const p = location.pathname;
   let m;
-  const run = (fn) => fn().catch((e) => render(h('div', { class: 'card' }, note(`Something went wrong: ${e.message}`, 'err'))));
+  const run = (fn) => fn().catch((e) => {
+    if (e.name !== 'AbortError') render(h('div', { class: 'card' }, note(`Something went wrong: ${e.message}`, 'err')));
+  });
   if (p === '/about') return about();
   if ((m = /^\/d\/([A-Za-z0-9_-]{22})$/.exec(p))) return run(() => send(m[1]));
   if ((m = /^\/r\/([A-Za-z0-9_-]{22})$/.exec(p))) return run(() => receive(m[1]));

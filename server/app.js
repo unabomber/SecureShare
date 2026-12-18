@@ -79,7 +79,10 @@ export function createApp(cfg, { now = Date.now } = {}) {
   const clientIp = (req) => {
     if (cfg.clientIpHeader) {
       const v = req.headers[cfg.clientIpHeader];
-      if (typeof v === 'string' && v) return v.split(',')[0].trim();
+      if (typeof v === 'string') {
+        const parts = v.split(',').map((s) => s.trim()).filter(Boolean);
+        if (parts.length > 0) return parts[parts.length - 1];
+      }
     }
     return req.socket.remoteAddress || 'unknown';
   };
@@ -155,9 +158,13 @@ export function createApp(cfg, { now = Date.now } = {}) {
       if (typeof b.tokenHash !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(b.tokenHash)) return fail(res, 400, 'bad_token_hash');
       if (!cfg.ttls.includes(b.ttl)) return fail(res, 400, 'bad_ttl');
       if (!pow.verify('create', b.pow)) return fail(res, 403, 'bad_pow');
-      if (db.count() >= cfg.maxDrops) return fail(res, 503, 'capacity');
+      const t = nowSec();
+      if (db.count(t) >= cfg.maxDrops) {
+        db.sweep(t);
+        if (db.count(t) >= cfg.maxDrops) return fail(res, 503, 'capacity');
+      }
       const id = randomBytes(16).toString('base64url');
-      const expiresAt = nowSec() + b.ttl;
+      const expiresAt = t + b.ttl;
       db.create(id, b.tokenHash, expiresAt);
       return json(res, 201, { id, expiresAt });
     }
@@ -186,8 +193,11 @@ export function createApp(cfg, { now = Date.now } = {}) {
     }
 
     if (sub === 'secret' && method === 'GET') {
-      const row = db.get(id, nowSec());
+      const t = nowSec();
+      const row = db.get(id, t);
       if (!row || !tokenOk(row, req) || !row.ciphertext) return fail(res, 404, 'not_found');
+      // Bound post-fetch lifetime so an un-deleted secret cannot linger until its original TTL.
+      db.capExpiry(id, t + 300);
       return json(res, 200, { ciphertext: Buffer.from(row.ciphertext).toString('base64url') });
     }
 

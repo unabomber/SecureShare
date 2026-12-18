@@ -32,12 +32,12 @@ export function createPow({ bits, ttlSec = 300, maxUsed = 100000, now = Date.now
       return { c, s: mac(purpose, c), bits };
     },
     verify(purpose, pow) {
-      if (!pow || typeof pow !== 'object') return false;
+      if (!pow || typeof pow !== 'object' || Array.isArray(pow)) return false;
       const { c, s, n } = pow;
       if (typeof c !== 'string' || typeof s !== 'string' || typeof n !== 'string') return false;
       if (c.length > 64 || s.length > 32 || !/^\d{1,12}$/.test(n)) return false;
       const exp = Number(c.split('.')[0]);
-      if (!(exp * 1000 > now())) return false;
+      if (!Number.isFinite(exp) || !(exp * 1000 > now())) return false;
       const a = Buffer.from(s);
       const b = Buffer.from(mac(purpose, c));
       if (a.length !== b.length || !timingSafeEqual(a, b)) return false;
@@ -45,7 +45,7 @@ export function createPow({ bits, ttlSec = 300, maxUsed = 100000, now = Date.now
       const h = createHash('sha256').update(`${c}.${n}`).digest();
       if (leadingZeroBits(h) < bits) return false;
       if (used.size >= maxUsed) this.sweep();
-      if (used.size >= maxUsed) return false;
+      if (used.size >= maxUsed) used.delete(used.keys().next().value);
       used.set(c, exp);
       return true;
     },

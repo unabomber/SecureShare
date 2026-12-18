@@ -1,4 +1,4 @@
-/** In-memory token bucket per key. Fails open (untracked) if the table is saturated. */
+/** In-memory token bucket per key with bounded LRU eviction. */
 export function createLimiter({ capacity, perSec, max = 50000, now = Date.now }) {
   const buckets = new Map();
   const refill = (b, t) => Math.min(capacity, b.tokens + ((t - b.at) / 1000) * perSec);
@@ -7,9 +7,13 @@ export function createLimiter({ capacity, perSec, max = 50000, now = Date.now })
     take(key) {
       const t = now();
       let b = buckets.get(key);
-      if (!b) {
+      if (b) {
+        // Refresh insertion order for LRU eviction.
+        buckets.delete(key);
+        buckets.set(key, b);
+      } else {
         if (buckets.size >= max) this.sweep();
-        if (buckets.size >= max) return true;
+        if (buckets.size >= max) buckets.delete(buckets.keys().next().value);
         b = { tokens: capacity, at: t };
         buckets.set(key, b);
       }

@@ -28,17 +28,29 @@ export function openDb(path) {
     fill: db.prepare('UPDATE drops SET ciphertext = ? WHERE id = ? AND ciphertext IS NULL AND expires_at > ?'),
     remove: db.prepare('DELETE FROM drops WHERE id = ?'),
     sweep: db.prepare('DELETE FROM drops WHERE expires_at <= ?'),
-    count: db.prepare('SELECT COUNT(*) AS n FROM drops'),
+    count: db.prepare('SELECT COUNT(*) AS n FROM drops WHERE expires_at > ?'),
+    capExpiry: db.prepare('UPDATE drops SET expires_at = ? WHERE id = ? AND expires_at > ?'),
   };
+
+  const checkpoint = () => db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
 
   return {
     create: (id, tokenHash, expiresAt) => q.create.run(id, tokenHash, expiresAt),
     get: (id, nowSec) => q.get.get(id, nowSec),
     fill: (id, blob, nowSec) => q.fill.run(blob, id, nowSec).changes,
-    remove: (id) => q.remove.run(id).changes,
-    sweep: (nowSec) => q.sweep.run(nowSec).changes,
-    count: () => Number(q.count.get().n),
-    checkpoint: () => db.exec('PRAGMA wal_checkpoint(TRUNCATE)'),
+    remove: (id) => {
+      const n = q.remove.run(id).changes;
+      if (n > 0) checkpoint();
+      return n;
+    },
+    sweep: (nowSec) => {
+      const n = q.sweep.run(nowSec).changes;
+      if (n > 0) checkpoint();
+      return n;
+    },
+    count: (nowSec) => Number(q.count.get(nowSec).n),
+    capExpiry: (id, maxExpiresAt) => q.capExpiry.run(maxExpiresAt, id, maxExpiresAt).changes,
+    checkpoint,
     close: () => db.close(),
   };
 }

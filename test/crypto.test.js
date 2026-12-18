@@ -124,3 +124,40 @@ test('proof of work solves at the requested difficulty', async () => {
   assert.equal(leadingZeroBits(Uint8Array.of(0, 0x10)), 11);
   assert.equal(leadingZeroBits(Uint8Array.of(0xff)), 0);
 });
+
+test('proof of work aborts cleanly when signaled', async () => {
+  const ac = new AbortController();
+  ac.abort();
+  await assert.rejects(
+    solvePow({ c: '9999999999.abc', s: 'sig', bits: 24 }, undefined, { signal: ac.signal }),
+    { name: 'AbortError' },
+  );
+});
+
+test('passkey vault pruning removes expired entries but keeps device cred and active vaults', async () => {
+  const store = new Map([
+    ['sealdrop:pk:cred', 'cred-id'],
+    ['sealdrop:pk:expired', JSON.stringify({ expiresAt: 100 })],
+    ['sealdrop:pk:corrupt', '{not-json'],
+    ['sealdrop:pk:active', JSON.stringify({ expiresAt: 200 })],
+    ['unrelated', 'keep'],
+  ]);
+  const prev = globalThis.localStorage;
+  globalThis.localStorage = {
+    get length() { return store.size; },
+    key: (i) => [...store.keys()][i] ?? null,
+    getItem: (k) => store.get(k) ?? null,
+    removeItem: (k) => store.delete(k),
+  };
+  try {
+    const { pruneExpiredPasskeyVaults } = await import('../public/passkey.js');
+    pruneExpiredPasskeyVaults(150);
+    assert.equal(store.has('sealdrop:pk:cred'), true);
+    assert.equal(store.has('sealdrop:pk:active'), true);
+    assert.equal(store.has('unrelated'), true);
+    assert.equal(store.has('sealdrop:pk:expired'), false);
+    assert.equal(store.has('sealdrop:pk:corrupt'), false);
+  } finally {
+    globalThis.localStorage = prev;
+  }
+});
